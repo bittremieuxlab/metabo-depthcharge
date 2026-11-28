@@ -169,6 +169,20 @@ class MultiMolMLP(nn.Module):
         return self.aggregator(stacked)  # (B, ..., d_model)
 
 
+def _pad_per_graph(x: torch.Tensor, sizes: torch.Tensor):
+    """Rows of ``x`` grouped by graph (``sizes`` rows each, in order) -> a
+    zero-padded ``(n_graphs, max(sizes), ...)`` tensor and its padding mask."""
+    graph_id = torch.repeat_interleave(torch.arange(len(sizes), device=x.device), sizes)
+    local = torch.arange(len(x), device=x.device) - torch.repeat_interleave(
+        torch.cumsum(sizes, 0) - sizes, sizes
+    )
+    width = int(sizes.max()) if len(sizes) else 0
+    out = x.new_zeros(len(sizes), width, *x.shape[1:])
+    out[graph_id, local] = x
+    pad = torch.arange(width, device=x.device)[None, :] >= sizes[:, None]
+    return out, pad
+
+
 class GraphMolEncoder(nn.Module):
     r"""GCN over molecular graphs, trained from scratch.
 
@@ -284,22 +298,15 @@ class GraphMolEncoder(nn.Module):
 
     def _scatter(self, x, nsize):
         """Node states -> per-molecule output, pooled or padded-with-mask."""
-        n_graphs = len(nsize)
-        graph_id = torch.repeat_interleave(
-            torch.arange(n_graphs, device=x.device), nsize
-        )
         if not self.per_atom:
+            n_graphs = len(nsize)
+            graph_id = torch.repeat_interleave(
+                torch.arange(n_graphs, device=x.device), nsize
+            )
             pooled = torch.zeros(n_graphs, x.shape[1], device=x.device, dtype=x.dtype)
             pooled.index_add_(0, graph_id, x)
             return pooled / nsize[:, None].to(x.dtype)
-        local = torch.arange(x.shape[0], device=x.device) - torch.repeat_interleave(
-            torch.cumsum(nsize, 0) - nsize, nsize
-        )
-        width = int(nsize.max())
-        out = torch.zeros(n_graphs, width, x.shape[1], device=x.device, dtype=x.dtype)
-        out[graph_id, local] = x
-        pad = torch.arange(width, device=x.device)[None, :] >= nsize[:, None]
-        return out, pad
+        return _pad_per_graph(x, nsize)
 
 
 class BondMolEncoder(GraphMolEncoder):
@@ -366,10 +373,12 @@ class BondMolEncoder(GraphMolEncoder):
         edge, computed as ``relu(W_x x[src] + (W_e E + b)[ecode])``: the same
         ``h0`` layer split over its two inputs, so the atom part runs once per
         atom and the bond part once per bond code instead of once per edge."""
-        w_x, w_e = self.h0.weight.split([graphs.FEAT_DIM, self.h0.out_features], 1)
-        atoms = functional.linear(x, w_x)
-        codes = functional.linear(self.ecodes[0].weight, w_e, self.h0.bias)
-        return functional.relu(atoms[src] + codes[ecode])
+        with torch.autocast(x.device.type, enabled=False):
+            x = x.float()
+            w_x, w_e = self.h0.weight.split([graphs.FEAT_DIM, self.h0.out_features], 1)
+            atoms = functional.linear(x, w_x)
+            codes = functional.linear(self.ecodes[0].weight, w_e, self.h0.bias)
+            return functional.relu(atoms[src] + codes[ecode])
 
     def _propagate(self, x, src, dst, ecode, erev, n):
         """Node states -> (updated node states, directed-edge messages)."""
@@ -385,13 +394,27 @@ class BondMolEncoder(GraphMolEncoder):
         out = functional.relu(self.node_out(torch.cat([x, node_sum], dim=-1)))
         return out, m
 
-    def forward(self, graph: dict):
-        """Encode a batch of graphs; see :meth:`GraphMolEncoder.forward`."""
+    def forward(self, graph: dict, return_bonds: bool = False):
+        """Encode a batch of graphs; see :meth:`GraphMolEncoder.forward`.
+
+        With ``return_bonds``, also return every molecule's directed bonds as
+        ``(states, ends, pad)``: the final messages :math:`m^{(T)}_{vw}`
+        ``(B, 2 * max_bonds, channels[0])``, the endpoints ``(v, w)`` numbered
+        within their molecule ``(B, 2 * max_bonds, 2)``, and the padding mask.
+        Each bond appears once per direction.
+        """
         x, nsize, bsize, src, dst, ecode, erev = self._unpack(graph)
         x, m = self._propagate(x, src, dst, ecode, erev, x.shape[0])
         if self.bond_tokens:
             return self._bond_scatter(m, ecode, erev, bsize)
-        return self._scatter(self.out(x), nsize)
+        out = self._scatter(self.out(x), nsize)
+        if not return_bonds:
+            return out
+        keep = ecode != graphs.SELF_LOOP_CODE  # per graph: its 2 * n_bonds edges
+        first_atom = torch.repeat_interleave(torch.cumsum(nsize, 0) - nsize, 2 * bsize)
+        ends = torch.stack([src[keep], dst[keep]], dim=-1) - first_atom[:, None]
+        states, pad = _pad_per_graph(m[keep], 2 * bsize)
+        return out, (states, _pad_per_graph(ends, 2 * bsize)[0], pad)
 
     def _bond_scatter(self, m, ecode, erev, bsize):
         """Directed-edge states -> one token per undirected bond, plus a padding mask."""

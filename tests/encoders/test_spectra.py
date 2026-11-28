@@ -478,3 +478,19 @@ def test_invalid_configurations_raise():
             subformula_encoder=mlp,
             metadata_encoder=MetadataEncoder(64, ["adduct"]),
         )
+
+
+@pytest.mark.parametrize("norm_first", [False, True])
+def test_spectrum_encoder_attention_runs_in_fp32_under_autocast(norm_first):
+    """bf16 attention drifts the layer-0 query/key weights until cuDNN's backward
+    overflows: attention computes (and back-propagates) in fp32 under autocast."""
+    torch.manual_seed(0)
+    enc = SpectrumEncoder(d_model=D_MODEL, n_layers=N_LAYERS, norm_first=norm_first)
+    batch = _make_batch()
+    seen = []
+    for layer in enc.transformer_encoder.layers:
+        layer.self_attn.register_forward_hook(lambda m, i, o: seen.append(o[0].dtype))
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        enc(*batch).sum().backward()
+    assert seen == [torch.float32] * N_LAYERS
+    assert all(p.grad is not None for p in enc.transformer_encoder.parameters())

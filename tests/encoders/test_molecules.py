@@ -189,3 +189,29 @@ def test_bond_encoder_initial_messages_equal_h0_on_concatenated_inputs(idx):
     g_split = torch.autograd.grad(split.square().sum(), params)
     for a, b in zip(g_split, g_ref, strict=True):
         torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5)
+
+
+def test_bond_encoder_initial_messages_stay_fp32_under_autocast(idx):
+    """bf16 would round the bond-code gather's summed backward to noise."""
+    enc = BondMolEncoder([32, 32, 32], 0.0, 32, per_atom=True)
+    x, _, _, src, _, ecode, _ = enc._unpack(idx)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert enc._initial_messages(x, src, ecode).dtype == torch.float32
+
+
+def test_bond_encoder_returns_directed_bonds(idx):
+    """return_bonds: same atom tokens, plus each bond once per direction with its
+    endpoints numbered within the molecule."""
+    torch.manual_seed(0)
+    enc = BondMolEncoder([32, 32, 32], 0.0, 32, per_atom=True).eval()
+    with torch.no_grad():
+        tokens, pad = enc(idx)
+        (tokens2, pad2), (states, ends, bond_pad) = enc(idx, return_bonds=True)
+    torch.testing.assert_close(tokens2, tokens)
+    assert torch.equal(pad2, pad)
+    for i, s in enumerate(GRAPH_SMILES):
+        mol = Molecule(s).mol
+        got = sorted(map(tuple, ends[i][~bond_pad[i]].tolist()))
+        bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in mol.GetBonds()]
+        assert got == sorted(bonds + [(w, v) for v, w in bonds])
+    assert states.shape[-1] == 32 and states[bond_pad].abs().sum() == 0

@@ -234,6 +234,16 @@ class PeakEncoder(nn.Module):
         return out
 
 
+class _FP32Attention(nn.MultiheadAttention):
+    """``nn.MultiheadAttention`` that runs in fp32 under autocast."""
+
+    def forward(self, query, key, value, *args, **kwargs):
+        with torch.autocast(query.device.type, enabled=False):
+            return super().forward(
+                query.float(), key.float(), value.float(), *args, **kwargs
+            )
+
+
 class SpectrumEncoder(SpectrumTransformerEncoder):
     """Spectrum encoder based on depthcharge's ``SpectrumTransformerEncoder``.
 
@@ -344,6 +354,8 @@ class SpectrumEncoder(SpectrumTransformerEncoder):
             )
             self.transformer_encoder = nn.TransformerEncoder(layer, n_layers)
         self.norm_first = norm_first
+        for layer in self.transformer_encoder.layers:  # same weights, fp32 math
+            layer.self_attn.__class__ = _FP32Attention
 
         self.precursor_cls = nn.Embedding(1, d_model) if use_global_token else None
 
