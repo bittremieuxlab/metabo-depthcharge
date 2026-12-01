@@ -28,6 +28,7 @@ dependencies = [
     "depthcharge-ms>=0.4.9",
     "transformers>=5.0",
     "safe-mol>=0.1.11",
+    "pathos",
 ]
 
 [project.optional-dependencies]
