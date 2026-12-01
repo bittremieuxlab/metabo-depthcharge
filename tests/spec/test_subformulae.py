@@ -3,14 +3,18 @@
 import numpy as np
 import pytest
 
+from metabo_depthcharge.mist_cf.common import chem_utils
 from metabo_depthcharge.mist_cf.common.chem_utils import (
     ELEMENT_DIM,
     formula_mass,
     ion_to_mass,
 )
 from metabo_depthcharge.spec.subformulae import (
+    MAX_RDBE_GAIN,
     assign_peak_subformulae,
     formula_to_dense,
+    plausible_subformulae,
+    rdbe,
 )
 
 
@@ -55,11 +59,50 @@ def test_assign_peak_subformulae():
         assert (v == 0).all()
 
 
-def test_assign_peak_subformulae_get_all_subsets_failure(monkeypatch):
-    def boom(_formula):
+def test_assign_peak_subformulae_either_carrier():
+    """An [M+NH4]+ fragment that shed NH3 carries a plain proton; a formate
+    adduct's fragment lacks one. Both match under the plain carrier."""
+    formula = "C9H8O4"  # aspirin
+    frag = (
+        formula_mass("C7H6O3") + ion_to_mass["[M+H]+"]
+    )  # salicylic acid (ketene loss), [F+H]+
+    _v, _p, valid = assign_peak_subformulae(np.array([frag]), formula, "[M+NH4]+")
+    assert valid.all()
+    own = (
+        formula_mass(formula) + ion_to_mass["[M+H3N+H]+"]
+    )  # the intact adduct still matches
+    _v, _p, valid = assign_peak_subformulae(np.array([own]), formula, "[M+NH4]+")
+    assert valid.all()
+    deprot = formula_mass("C7H6O3") + ion_to_mass["[M-H]-"]
+    _v, _p, valid = assign_peak_subformulae(np.array([deprot]), formula, "[M+HCOOH-H]-")
+    assert valid.all()
+
+
+def test_plausible_subformulae_rdbe_window():
+    parent = formula_to_dense("C9H8O4")  # RDBE 6
+    subsets, masses = plausible_subformulae(parent)
+    r = rdbe(subsets.astype(float))
+    assert r.min() >= 0 and r.max() <= 6 + MAX_RDBE_GAIN
+    assert len(masses) == len(subsets)
+    as_rows = {tuple(s) for s in subsets}
+    assert tuple(formula_to_dense("C7H5O2")) in as_rows  # RDBE 5.5: kept
+    assert (
+        tuple(formula_to_dense("C9O4")) not in as_rows
+    )  # H-stripped, RDBE 10: dropped
+    assert tuple(formula_to_dense("CH8")) not in as_rows  # RDBE -2: dropped
+    # an intrinsically charged precursor (RDBE < 0) keeps its own formula
+    choline = formula_to_dense("C5H14NO")  # RDBE -0.5
+    assert tuple(choline) in {tuple(s) for s in plausible_subformulae(choline)[0]}
+    assert rdbe(formula_to_dense("SiH4").astype(float)) == 0  # Si counts as tetravalent
+
+
+def test_assign_peak_subformulae_enumeration_failure(monkeypatch):
+    def boom(_parent):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr("metabo_depthcharge.spec.subformulae.get_all_subsets", boom)
+    monkeypatch.setattr(
+        "metabo_depthcharge.spec.subformulae.plausible_subformulae", boom
+    )
 
     formula = "C9H8O4"
     parent = formula_to_dense(formula)
@@ -69,3 +112,42 @@ def test_assign_peak_subformulae_get_all_subsets_failure(monkeypatch):
     np.testing.assert_array_equal(parent_vec, parent)  # already computed before the try
     assert not valid.any()
     assert (vectors == 0).all()
+
+
+def test_mistcf_assign_subforms_fragment_ions():
+    """mist-cf's assignment records the ion each peak matched; on a tie (the
+    same ion read two ways) the plain-proton reading wins."""
+    formula = "C9H9NO4"
+    frag = (
+        formula_mass("C7H6O3") + ion_to_mass["[M+H]+"]
+    )  # no N: only the plain reading fits
+    tie = formula_mass(formula) + ion_to_mass["[M+H]+"]  # = C9H6O4 + NH4
+    spec = np.array([[frag, 1.0], [tie, 0.5]])
+    for assign in (chem_utils.assign_subforms, chem_utils.assign_subforms_mitm):
+        tbl = assign(formula, spec, "[M+H3N+H]+")["output_tbl"]
+        assert [formula_to_dense(f).tolist() for f in tbl["formula"]] == [
+            formula_to_dense("C7H6O3").tolist(),
+            formula_to_dense(formula).tolist(),
+        ]
+        assert tbl["ions"] == ["[M+H]+", "[M+H]+"]
+        np.testing.assert_allclose(tbl["mono_mass"], spec[:, 0], atol=1e-9)
+    # an intrinsic charge keeps its own ion
+    assert chem_utils.fragment_ions("[M]+") == ["[M]+"]
+    assert chem_utils.fragment_ions("[M+H3N+H]+") == ["[M+H]+", "[M+H3N+H]+"]
+
+
+def test_mistcf_mitm_matches_full_enumeration():
+    rng = np.random.default_rng(0)
+    for formula in ["C20H25N3O", "C16H13ClN2O", "C33H35FN2O5"]:
+        dense = formula_to_dense(formula)
+        for ion in ["[M+H3N+H]+", "[M+HCOOH-H]-", "[M+Cl]-", "[M+Na]+"]:
+            subs = rng.integers(0, dense + 1, size=(30, ELEMENT_DIM))
+            ions = rng.choice(chem_utils.fragment_ions(ion), size=30)
+            mz = subs @ chem_utils.VALID_MONO_MASSES + np.array(
+                [ion_to_mass[i] for i in ions]
+            )
+            mz = mz[mz > 20] * (1 + rng.normal(0, 3e-6, (mz > 20).sum()))
+            spec = np.stack([mz, np.ones_like(mz)], 1)
+            full = chem_utils.assign_subforms(formula, spec, ion)["output_tbl"]
+            mitm = chem_utils.assign_subforms_mitm(formula, spec, ion)["output_tbl"]
+            assert full["formula"] == mitm["formula"] and full["ions"] == mitm["ions"]

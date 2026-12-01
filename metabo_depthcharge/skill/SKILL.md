@@ -121,6 +121,11 @@ index-selects and no per-molecule Python loop. Repeated row ids are fine.
   returns a dict keyed by set name, which `SpectrumEncoder` cannot consume.
   `drop_peaks_without_subformula=True` keeps only explained peaks. `adduct_from_subformula=True`
   feeds the set's adduct to `MetadataEncoder`, e.g. a predicted adduct at inference time.
+- Peak subformulae (`assign_peak_subformulae`, and mist_cf's `assign_subforms`) let a peak carry
+  the adduct **or a plain proton** gained/lost (`chem_utils.fragment_ions`): NH4+, formate and
+  Cl- adducts mostly shed before fragmenting. On a tie the plain-proton reading wins. Subformula
+  RDBE must lie in `[min(0, parent), parent + 2]` (`chem_utils.rdbe_window`). Sets built before
+  this rule (2026-12) put the adduct on every peak and only required RDBE >= 0.
 - Stored m/z is float64, but `collate` and `transform` hand out float32 (about 0.06 ppm at
   m/z 1000). Do exact-mass arithmetic on the Arrow column, not on batches.
 
@@ -160,6 +165,9 @@ index-selects and no per-molecule Python loop. Repeated row ids are fine.
   `04_create_subformulae_assignment` → `mist_cf_score.train` → `mist_cf_score.predict_mgf`.
   It needs a ground-truth formula for every training spectrum. Step 04 accepts
   `--start-idx/--end-idx` for array jobs.
+- Step 04 and `predict_mgf` record, per peak, the ion that matched (`"ions"`, the adduct or the
+  plain proton), and the model reads it as a per-peak one-hot. Subformulae and checkpoints built
+  before 2026-12 used the adduct for every peak: rebuild step 04 and retrain, don't mix them.
 - Train and predict with the **same adduct set**: `--adducts` in step 02 and in `predict_mgf`.
   A model trained with `--known-adduct` must also predict with `--known-adduct`.
 - Precursor m/z quality dominates accuracy: roughly 0.1 top-1 per ppm of precursor error.

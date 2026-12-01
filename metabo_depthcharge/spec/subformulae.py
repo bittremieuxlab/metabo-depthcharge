@@ -1,18 +1,42 @@
-"""Peak subformula assignment as in MIST."""
+"""Peak subformula assignment, after MIST, with two changes: a peak may carry the
+adduct or a plain proton gained/lost (NH4+, formate and Cl- adducts mostly shed
+the adduct before fragmenting), and a subformula's RDBE must lie in a broad
+window around its precursor's."""
 
 import numpy as np
 
 from metabo_depthcharge.mist_cf.common.chem_utils import (
     ELEMENT_DIM,
+    ELEMENT_VECTORS,
     ION_LST,
+    MAX_RDBE_GAIN,  # noqa: F401  (re-exported)
     clipped_ppm,
-    get_all_subsets,
+    closest_subforms,
+    get_all_subsets_dense,
     ion_remap,
-    ion_to_mass,
+    rdbe,  # noqa: F401  (re-exported)
 )
 from metabo_depthcharge.mist_cf.common.chem_utils import (
     formula_to_dense as _formula_to_dense,
 )
+
+
+def plausible_subformulae(parent_vec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Every sub-multiset of ``parent_vec`` with an RDBE in
+    ``[min(0, RDBE(parent)), RDBE(parent) + MAX_RDBE_GAIN]``, and its mass.
+
+    The same candidates mist-cf's subformula assignment uses
+    (:func:`~metabo_depthcharge.mist_cf.common.chem_utils.rdbe_window`).
+
+    Returns
+    -------
+    subsets : np.ndarray
+        ``(S, ELEMENT_DIM)`` int16.
+    masses : np.ndarray
+        ``(S,)`` monoisotopic neutral masses.
+    """
+    subsets, masses = get_all_subsets_dense(parent_vec, ELEMENT_VECTORS)
+    return subsets.astype(np.int16), masses
 
 
 def formula_to_dense(formula: str) -> np.ndarray:
@@ -64,7 +88,11 @@ def assign_peak_subformulae(
 
     For each peak, finds the closest subformula of ``formula`` within
     ``ppm`` and records its bag-of-atoms vector. Unmatched peaks get a
-    zero vector. Returns zero vectors for empty, invalid, or unsupported
+    zero vector. Candidates are the :func:`plausible_subformulae` (RDBE
+    window), ionized with either charge carrier: ``adduct`` itself, or a
+    plain proton gained (positive mode) or lost (negative mode), as in
+    mist-cf (:func:`~metabo_depthcharge.mist_cf.common.chem_utils.closest_subforms`).
+    Which carrier matched is not recorded. Returns zero vectors for empty, invalid, or unsupported
     formula/adduct combinations.
 
     Parameters
@@ -117,14 +145,12 @@ def assign_peak_subformulae(
         return vectors.flatten(), parent_vec, valid
 
     try:
-        cross_prod, masses = get_all_subsets(formula)
+        cross_prod, masses = plausible_subformulae(parent_vec)
     except Exception:
         return vectors.flatten(), parent_vec, valid
 
-    masses_with_ion = masses + ion_to_mass[adduct]
-    abs_diffs = np.abs(mz[:, None] - masses_with_ion[None, :])
-    best_inds = abs_diffs.argmin(axis=1)
-    min_abs_diff = abs_diffs[np.arange(n_peaks), best_inds]
+    # either charge carrier: the adduct, or a plain proton gained/lost
+    best_inds, min_abs_diff, _ions = closest_subforms(mz, masses, adduct)
     rel_diff = clipped_ppm(min_abs_diff, mz)
 
     valid = rel_diff < ppm

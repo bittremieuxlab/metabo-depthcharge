@@ -352,11 +352,66 @@ instrument_to_tol = {
     "unknown": 15,
 }
 
+# RDBE (rings plus double bonds) = 1 + 0.5 * dense . rdbe_mult, i.e. valence - 2
+# per atom. Elements not listed (O, S, Se, Fe, Co) count as divalent.
 rdbe_mult = np.zeros_like(ELEMENT_VECTORS[0])
-els = ["C", "N", "P", "H", "Cl", "Br", "I", "F"]
-weights = [2, 1, 1, -1, -1, -1, -1, -1]
+els = ["C", "Si", "N", "P", "B", "As", "H", "Cl", "Br", "I", "F", "Na", "K"]
+weights = [2, 2, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]
 for k, v in zip(els, weights, strict=False):
     rdbe_mult[element_to_ind[k]] = v
+
+#: A peak's subformula may have at most this many more RDBE than its precursor
+#: formula. Cleaving two bonds with a hydrogen shift reaches +2.
+MAX_RDBE_GAIN = 2.0
+
+def rdbe(dense):
+    """RDBE of bag-of-atoms vector(s) ``(..., CHEM_ELEMENT_NUM)``."""
+    return 1 + 0.5 * dense.dot(rdbe_mult)
+
+
+def rdbe_window(parent_dense):
+    """Lowest and highest RDBE a subformula of ``parent_dense`` may have: the
+    usual >= 0 (relaxed only for a precursor that is itself below it, i.e. an
+    intrinsically charged cation's formula) up to MAX_RDBE_GAIN above the parent."""
+    top = rdbe(parent_dense)
+    return min(0.0, top), top + MAX_RDBE_GAIN
+
+
+def fragment_ions(ion_type):
+    """Ion types a fragment of an ``ion_type`` precursor may carry: a plain
+    proton gained (positive mode) / lost (negative mode), or the adduct itself.
+    NH4+, formate and Cl- adducts mostly shed the adduct before fragmenting,
+    leaving [F+H]+ / [F-H]- fragments, so the plain proton comes first and wins
+    ties (`closest_subforms`). An intrinsic charge ([M]+, [M]-) has nothing to
+    shed and keeps its own ion only."""
+    plain = "[M+H]+" if ion_to_mode[ion_type] == "pos" else "[M-H]-"
+    if ion_type in ("[M]+", "[M]-") or ion_to_mass[ion_type] == ion_to_mass[plain]:
+        return [ion_type]
+    return [plain, ion_type]
+
+
+#: Da. A later fragment ion replaces an earlier one only when it explains the
+#: peak better by more than this: [F+NH4]+ and [F+NH3+H]+ (or [F+HCOO]- and
+#: [F+CH2O2-H]-) are the same ion read two ways, and keep the plain-proton reading.
+_ION_TIE_TOL = 1e-6
+
+
+def closest_subforms(spec_masses, masses, ion_type):
+    """Per peak m/z: index of the closest subformula (neutral ``masses``) under
+    any of ``fragment_ions(ion_type)``, its absolute mass difference, and that
+    ion. Ties (within _ION_TIE_TOL) go to the earlier ion, the plain proton."""
+    best_inds = np.zeros(len(spec_masses), dtype=int)
+    best_diff = np.full(len(spec_masses), np.inf)
+    best_ion = np.full(len(spec_masses), ion_type, dtype=object)
+    if len(masses) == 0:
+        return best_inds, best_diff, best_ion
+    for ion in fragment_ions(ion_type):
+        ionized = masses + ion_to_mass[ion]
+        inds = np.abs(spec_masses[:, None] - ionized[None, :]).argmin(-1)
+        diff = np.abs(spec_masses - ionized[inds])
+        closer = diff < best_diff - _ION_TIE_TOL
+        best_inds[closer], best_diff[closer], best_ion[closer] = inds[closer], diff[closer], ion
+    return best_inds, best_diff, best_ion
 
 
 def get_ion_idx(ionization: str) -> int:
@@ -389,7 +444,7 @@ def get_all_subsets_dense(dense_formula, element_vectors):
     zero_vec = np.zeros((1, element_vectors.shape[-1]))
     cross_prod = reduce(cross_sum, vectorized_formula, zero_vec)
 
-    cross_prod_inds = rdbe_filter(cross_prod)
+    cross_prod_inds = rdbe_filter(cross_prod, dense_formula)
     cross_prod = cross_prod[cross_prod_inds]
     all_masses = cross_prod.dot(VALID_MONO_MASSES)
     return cross_prod, all_masses
@@ -400,10 +455,11 @@ def get_all_subsets(chem_formula):
     return get_all_subsets_dense(dense_formula, element_vectors=ELEMENT_VECTORS)
 
 
-def rdbe_filter(cross_prod):
-    rdbe_total = 1 + 0.5 * cross_prod.dot(rdbe_mult)
-    filter_inds = np.argwhere(rdbe_total >= 0).flatten()
-    return filter_inds
+def rdbe_filter(cross_prod, parent_dense):
+    """Indices of the subformulae in ``cross_prod`` inside ``rdbe_window(parent_dense)``."""
+    low, high = rdbe_window(parent_dense)
+    rdbe_total = rdbe(cross_prod)
+    return np.argwhere((rdbe_total >= low) & (rdbe_total <= high)).flatten()
 
 
 # ---------------------------------------------------------------------------
@@ -454,15 +510,18 @@ def assign_subforms_mitm(form, spec, ion_type, mass_diff_thresh=15, window_facto
       so any subformula that could be retained is inside the window, and the
       closest one inside the window equals the global closest whenever the
       global closest is within the window (i.e. whenever the peak is retained).
-    * rdbe filtering is additive across the two halves
-      (1 + 0.5*(rdbe_A + rdbe_B) >= 0), reproducing the original's per-subset
-      rdbe_filter exactly.
+    * rdbe is additive across the two halves
+      (1 + 0.5*(rdbe_A + rdbe_B)), reproducing the original's per-subset
+      rdbe_filter window exactly.
+    * Each fragment ion type is searched in `fragment_ions` order and replaced
+      only by one closer by more than _ION_TIE_TOL, as in `closest_subforms`.
     * The original's post-filter dedup loop is a no-op (its formula_idx_dict is
       never populated), so retained peaks pass through unchanged and in order.
     """
     dense_formula = formula_to_dense(form)
     counts = dense_formula.astype(np.int64)
     nonzero = np.nonzero(counts)[0]
+    rdbe_low, rdbe_high = rdbe_window(dense_formula)
 
     a_inds, b_inds = _mitm_split(nonzero, counts)
     A_dense, A_mass, A_rdbe = _enumerate_half(a_inds, counts)
@@ -472,39 +531,42 @@ def assign_subforms_mitm(form, spec, ion_type, mass_diff_thresh=15, window_facto
     B_dense, B_mass, B_rdbe = B_dense[order], B_mass[order], B_rdbe[order]
 
     spec_masses, spec_intens = spec[:, 0], spec[:, 1]
-    ion_mass = ion_to_mass[ion_type]
     n_peaks = len(spec_masses)
 
     best_diff = np.full(n_peaks, np.inf)
     best_dense = np.zeros((n_peaks, CHEM_ELEMENT_NUM))
+    best_ion = [ion_type] * n_peaks
 
     clip_mass = np.where(spec_masses < 200, 200.0, spec_masses)
     window = window_factor * mass_diff_thresh * clip_mass / 1e6 + 1e-6
 
     for p in range(n_peaks):
-        target_neutral = spec_masses[p] - ion_mass
-        need = target_neutral - A_mass  # required B-half mass for each A-half subset
-        w = window[p]
-        lo = np.searchsorted(B_mass, need - w, side="left")
-        hi = np.searchsorted(B_mass, need + w, side="right")
-        pair_counts = hi - lo
-        nz = np.nonzero(pair_counts)[0]
-        if nz.size == 0:
-            continue
-        a_rep = np.repeat(nz, pair_counts[nz])
-        b_idx = np.concatenate([np.arange(lo[a], hi[a]) for a in nz])
+        for ion in fragment_ions(ion_type):
+            target_neutral = spec_masses[p] - ion_to_mass[ion]
+            need = target_neutral - A_mass  # required B-half mass for each A-half subset
+            w = window[p]
+            lo = np.searchsorted(B_mass, need - w, side="left")
+            hi = np.searchsorted(B_mass, need + w, side="right")
+            pair_counts = hi - lo
+            nz = np.nonzero(pair_counts)[0]
+            if nz.size == 0:
+                continue
+            a_rep = np.repeat(nz, pair_counts[nz])
+            b_idx = np.concatenate([np.arange(lo[a], hi[a]) for a in nz])
 
-        rdbe_total = 1 + 0.5 * (A_rdbe[a_rep] + B_rdbe[b_idx])
-        keep = rdbe_total >= 0
-        if not keep.any():
-            continue
-        a_rep, b_idx = a_rep[keep], b_idx[keep]
+            rdbe_total = 1 + 0.5 * (A_rdbe[a_rep] + B_rdbe[b_idx])
+            keep = (rdbe_total >= rdbe_low) & (rdbe_total <= rdbe_high)
+            if not keep.any():
+                continue
+            a_rep, b_idx = a_rep[keep], b_idx[keep]
 
-        comb_mass = A_mass[a_rep] + B_mass[b_idx]
-        diff = np.abs(comb_mass - target_neutral)
-        k = int(np.argmin(diff))
-        best_diff[p] = diff[k]
-        best_dense[p] = A_dense[a_rep[k]] + B_dense[b_idx[k]]
+            comb_mass = A_mass[a_rep] + B_mass[b_idx]
+            diff = np.abs(comb_mass - target_neutral)
+            k = int(np.argmin(diff))
+            if diff[k] < best_diff[p] - _ION_TIE_TOL:
+                best_diff[p] = diff[k]
+                best_dense[p] = A_dense[a_rep[k]] + B_dense[b_idx[k]]
+                best_ion[p] = ion
 
     rel_mass_diff = clipped_ppm(best_diff, spec_masses)
     valid_mask = rel_mass_diff < mass_diff_thresh
@@ -512,12 +574,12 @@ def assign_subforms_mitm(form, spec, ion_type, mass_diff_thresh=15, window_facto
     spec_masses = spec_masses[valid_mask]
     spec_intens = spec_intens[valid_mask]
     dense_valid = best_dense[valid_mask]
+    ion_types = np.array(best_ion)[valid_mask]
 
-    mono_mass = dense_valid.dot(VALID_MONO_MASSES) + ion_mass
+    mono_mass = dense_valid.dot(VALID_MONO_MASSES) + np.array([ion_to_mass[i] for i in ion_types])
     abs_mass_diff = np.abs(spec_masses - mono_mass)
     rel_mass_diff = clipped_ppm(abs_mass_diff, spec_masses)
     formulas = np.array([vec_to_formula(d) for d in dense_valid])
-    ion_types = np.array([ion_type] * len(formulas))
 
     if spec_intens.size == 0:
         output_tbl = None
@@ -552,17 +614,14 @@ def assign_subforms_fast(
 
 
 def assign_subforms(form, spec, ion_type, mass_diff_thresh=15):
+    """Label each peak with its closest subformula of ``form`` within
+    ``mass_diff_thresh`` ppm. Subformulae lie in the RDBE window
+    (`rdbe_filter`) and are ionized with any of `fragment_ions`; the ion that
+    matched is recorded per peak in ``"ions"``."""
     cross_prod, masses = get_all_subsets(form)
     spec_masses, spec_intens = spec[:, 0], spec[:, 1]
 
-    ion_masses = ion_to_mass[ion_type]
-    masses_with_ion = masses + ion_masses
-    ion_types = np.array([ion_type] * len(masses_with_ion))
-
-    mass_diffs = np.abs(spec_masses[:, None] - masses_with_ion[None, :])
-
-    formula_inds = mass_diffs.argmin(-1)
-    min_mass_diff = mass_diffs[np.arange(len(mass_diffs)), formula_inds]
+    formula_inds, min_mass_diff, ion_types = closest_subforms(spec_masses, masses, ion_type)
     rel_mass_diff = clipped_ppm(min_mass_diff, spec_masses)
 
     valid_mask = rel_mass_diff < mass_diff_thresh
@@ -571,10 +630,10 @@ def assign_subforms(form, spec, ion_type, mass_diff_thresh=15):
     min_mass_diff = min_mass_diff[valid_mask]
     rel_mass_diff = rel_mass_diff[valid_mask]
     formula_inds = formula_inds[valid_mask]
+    ion_types = ion_types[valid_mask]
 
     formulas = np.array([vec_to_formula(j) for j in cross_prod[formula_inds]])
-    formula_masses = masses_with_ion[formula_inds]
-    ion_types = ion_types[formula_inds]
+    formula_masses = masses[formula_inds] + np.array([ion_to_mass[i] for i in ion_types])
 
     formula_idx_dict = {}
     uniq_mask = []
