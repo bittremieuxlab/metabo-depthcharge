@@ -5,5 +5,6 @@
 
 installation
 quickstart
+agent_skill
 contributing
 ```

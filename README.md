@@ -20,6 +20,14 @@ pip install git+https://github.com/bittremieuxlab/metabo-depthcharge.git
 See the [documentation](https://metabo-depthcharge.readthedocs.io/) for the
 full user guide.
 
+## Agent skill
+
+The package ships [`metabo_depthcharge/skill/SKILL.md`](metabo_depthcharge/skill/SKILL.md),
+a guide for AI coding assistants (e.g. Claude Code) to what the package implements, how its
+parts connect, and its conventions. See the
+[agent skill docs](https://metabo-depthcharge.readthedocs.io/en/latest/agent_skill.html) for
+how to install it.
+
 ## Development setup
 
 Requires [uv](https://docs.astral.sh/uv/).
