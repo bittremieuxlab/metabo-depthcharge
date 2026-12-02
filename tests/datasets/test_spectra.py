@@ -337,9 +337,12 @@ def test_add_subformulae_missing_column_raises(tmp_path):
 
 def test_add_subformulae_adds_columns_and_reshapes(ds_with_subformulae):
     ds = ds_with_subformulae
-    assert {"gt_subformula_vec", "gt_parent_formula_vec", "gt_adduct"} <= set(
-        ds.ds.column_names
-    )
+    assert {
+        "gt_subformula_vec",
+        "gt_parent_formula_vec",
+        "gt_adduct",
+        "gt_subformula_carrier",
+    } <= set(ds.ds.column_names)
 
     row0 = ds[0]
     assert row0["gt_subformula_vec"].shape == (
@@ -351,9 +354,11 @@ def test_add_subformulae_adds_columns_and_reshapes(ds_with_subformulae):
     )
     assert row0["gt_subformula_vec"][1].sum() == 0  # peak 1 (9999.0) didn't match
     assert row0["gt_adduct"] == ADDUCT
+    assert row0["gt_subformula_carrier"].tolist() == [1, 0]  # proton, unmatched
 
     row1 = ds[1]  # empty formula/adduct -> all-zero vectors
     assert int(row1["gt_subformula_vec"].sum()) == 0
+    assert row1["gt_subformula_carrier"].tolist() == [0]
     assert int(row1["gt_parent_formula_vec"].sum()) == 0
 
 
@@ -369,6 +374,8 @@ def test_create_subformulae_name_filters_other_sets(
     assert "pred_subformula_vec" not in only_gt.ds.column_names
     assert "pred_parent_formula_vec" not in only_gt.ds.column_names
     assert "pred_adduct" not in only_gt.ds.column_names
+    assert "pred_subformula_carrier" not in only_gt.ds.column_names
+    assert "gt_subformula_carrier" in only_gt.ds.column_names
 
 
 def test_create_unknown_subformulae_name_raises(ds_with_subformulae, tmp_path):
@@ -387,6 +394,7 @@ def test_drop_peaks_without_subformula_filters_row(ds_with_subformulae, tmp_path
     row0 = ds[0]
     assert len(row0["mz"]) == 1  # only the matched peak survives
     assert row0["gt_subformula_vec"].shape == (1, ELEMENT_DIM)
+    assert row0["gt_subformula_carrier"].tolist() == [1]
 
     row1 = ds[1]
     assert len(row1["mz"]) == 0  # its only peak was unmatched
@@ -406,8 +414,10 @@ def test_collate_flattens_single_subformula_set(ds_with_subformulae):
     batch = ds_with_subformulae.collate(
         [ds_with_subformulae[0], ds_with_subformulae[1]]
     )
-    assert set(batch["subformulae"]) == {"form_vec", "parent_form_vec"}
+    assert set(batch["subformulae"]) == {"form_vec", "parent_form_vec", "carrier"}
     assert batch["subformulae"]["form_vec"].shape[0] == 2
+    assert batch["subformulae"]["carrier"].tolist() == [[1, 0], [0, 0]]  # 0-padded
+    assert "gt_subformula_carrier" not in batch
     assert batch["subformulae"]["parent_form_vec"].shape == (2, ELEMENT_DIM)
 
 

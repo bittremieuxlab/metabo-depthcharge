@@ -63,3 +63,5 @@ Subformulae
 
    formula_to_dense
    assign_peak_subformulae
+   carrier_ion
+   carriers

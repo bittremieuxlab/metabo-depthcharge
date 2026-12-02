@@ -123,7 +123,10 @@ index-selects and no per-molecule Python loop. Repeated row ids are fine.
   feeds the set's adduct to `MetadataEncoder`, e.g. a predicted adduct at inference time.
 - Peak subformulae (`assign_peak_subformulae`, and mist_cf's `assign_subforms`) let a peak carry
   the adduct **or a plain proton** gained/lost (`chem_utils.fragment_ions`): NH4+, formate and
-  Cl- adducts mostly shed before fragmenting. On a tie the plain-proton reading wins. Subformula
+  Cl- adducts mostly shed before fragmenting. On a tie the plain-proton reading wins.
+  `add_subformulae` stores which carrier matched in `{name}_subformula_carrier` (int8 per peak:
+  1 = plain proton, 2 = the adduct, 0 = no subformula; `spec.subformulae.carrier_ion` gives the
+  ion, `carriers(adduct)` the options); `collate` adds it as `subformulae["carrier"]`. Subformula
   RDBE must lie in `[min(0, parent), parent + 2]` (`chem_utils.rdbe_window`). Sets built before
   this rule (2026-12) put the adduct on every peak and only required RDBE >= 0.
 - Stored m/z is float64, but `collate` and `transform` hand out float32 (about 0.06 ppm at

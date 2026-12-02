@@ -12,13 +12,49 @@ from metabo_depthcharge.mist_cf.common.chem_utils import (
     MAX_RDBE_GAIN,  # noqa: F401  (re-exported)
     clipped_ppm,
     closest_subforms,
+    fragment_ions,
     get_all_subsets_dense,
     ion_remap,
+    ion_to_mode,
     rdbe,  # noqa: F401  (re-exported)
 )
 from metabo_depthcharge.mist_cf.common.chem_utils import (
     formula_to_dense as _formula_to_dense,
 )
+
+
+#: Per-peak charge carrier codes, as stored in ``{name}_subformula_carrier``
+#: (:meth:`~metabo_depthcharge.datasets.SpectrumDataset.add_subformulae`).
+NO_CARRIER = 0  #: peak has no subformula
+PROTON_CARRIER = 1  #: a plain proton gained (positive mode) or lost (negative mode)
+ADDUCT_CARRIER = (
+    2  #: the precursor's own adduct (only when it differs from a plain proton)
+)
+
+
+def carrier_ion(adduct: str, carrier: int) -> str:
+    """The ion (mist-cf name, e.g. ``"[M+H]+"``) a fragment of an ``adduct``
+    precursor has under ``carrier`` (:data:`PROTON_CARRIER` or
+    :data:`ADDUCT_CARRIER`). Its mass is ``chem_utils.ion_to_mass[ion]``."""
+    adduct = ion_remap.get(adduct, adduct)
+    if carrier == ADDUCT_CARRIER:
+        return adduct
+    if carrier == PROTON_CARRIER:
+        return "[M+H]+" if ion_to_mode[adduct] == "pos" else "[M-H]-"
+    raise ValueError(f"no ion for carrier {carrier}")
+
+
+def carriers(adduct: str) -> list[int]:
+    """Carrier codes a fragment of an ``adduct`` precursor may have, in the
+    order :func:`~metabo_depthcharge.mist_cf.common.chem_utils.fragment_ions`
+    tries them: ``[PROTON_CARRIER, ADDUCT_CARRIER]``, or one of them when the
+    adduct is a plain proton (``[M+H]+``, ``[M-H]-``) or an intrinsic charge
+    (``[M]+``, ``[M]-``)."""
+    adduct = ion_remap.get(adduct, adduct)
+    return [
+        PROTON_CARRIER if ion == carrier_ion(adduct, PROTON_CARRIER) else ADDUCT_CARRIER
+        for ion in fragment_ions(adduct)
+    ]
 
 
 def plausible_subformulae(parent_vec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -83,7 +119,8 @@ def assign_peak_subformulae(
     formula: str,
     adduct: str,
     ppm: float = 10.0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    return_carriers: bool = False,
+) -> tuple[np.ndarray, ...]:
     """Assign MIST-CF-style subformulae to spectrum peaks.
 
     For each peak, finds the closest subformula of ``formula`` within
@@ -92,7 +129,8 @@ def assign_peak_subformulae(
     window), ionized with either charge carrier: ``adduct`` itself, or a
     plain proton gained (positive mode) or lost (negative mode), as in
     mist-cf (:func:`~metabo_depthcharge.mist_cf.common.chem_utils.closest_subforms`).
-    Which carrier matched is not recorded. Returns zero vectors for empty, invalid, or unsupported
+    With ``return_carriers=True``, also returns which carrier matched each
+    peak. Returns zero vectors for empty, invalid, or unsupported
     formula/adduct combinations.
 
     Parameters
@@ -105,6 +143,8 @@ def assign_peak_subformulae(
         Adduct string, e.g. ``"[M+H]+"``.
     ppm : float
         Mass tolerance in ppm for subformula matching.
+    return_carriers : bool
+        Also return the per-peak charge carriers (fourth output).
 
     Returns
     -------
@@ -117,6 +157,11 @@ def assign_peak_subformulae(
     valid : np.ndarray
         Boolean mask, shape ``(N_peaks,)``. ``True`` for peaks that were
         matched to a subformula within ``ppm``.
+    carriers : np.ndarray
+        Only with ``return_carriers=True``. Shape ``(N_peaks,)``, dtype
+        ``int8``: :data:`PROTON_CARRIER` or :data:`ADDUCT_CARRIER` for matched
+        peaks, :data:`NO_CARRIER` for the rest. :func:`carrier_ion` gives the
+        matching ion.
 
     See Also
     --------
@@ -129,31 +174,39 @@ def assign_peak_subformulae(
     vectors = np.zeros((n_peaks, ELEMENT_DIM), dtype=np.int16)
     parent_vec = np.zeros(ELEMENT_DIM, dtype=np.int16)
     valid = np.zeros(n_peaks, dtype=bool)
+    peak_carriers = np.full(n_peaks, NO_CARRIER, dtype=np.int8)
+
+    def result():
+        out = (vectors.flatten(), parent_vec, valid)
+        return out + (peak_carriers,) if return_carriers else out
 
     if not isinstance(formula, str) or not formula:
-        return vectors.flatten(), parent_vec, valid
+        return result()
     try:
         parent_vec = formula_to_dense(formula)
     except Exception:
-        return vectors.flatten(), parent_vec, valid
+        return result()
 
     if not isinstance(adduct, str) or not adduct:
-        return vectors.flatten(), parent_vec, valid
+        return result()
 
     adduct = ion_remap.get(adduct, adduct)
     if adduct not in ION_LST or n_peaks == 0:
-        return vectors.flatten(), parent_vec, valid
+        return result()
 
     try:
         cross_prod, masses = plausible_subformulae(parent_vec)
     except Exception:
-        return vectors.flatten(), parent_vec, valid
+        return result()
 
     # either charge carrier: the adduct, or a plain proton gained/lost
-    best_inds, min_abs_diff, _ions = closest_subforms(mz, masses, adduct)
+    best_inds, min_abs_diff, ions = closest_subforms(mz, masses, adduct)
     rel_diff = clipped_ppm(min_abs_diff, mz)
 
     valid = rel_diff < ppm
     vectors[valid] = cross_prod[best_inds[valid]].astype(np.int16)
-
-    return vectors.flatten(), parent_vec, valid
+    proton = carrier_ion(adduct, PROTON_CARRIER)
+    peak_carriers[valid] = np.where(
+        ions[valid] == proton, PROTON_CARRIER, ADDUCT_CARRIER
+    )
+    return result()

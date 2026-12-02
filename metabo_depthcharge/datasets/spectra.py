@@ -375,6 +375,7 @@ class SpectrumDataset(torch.utils.data.Dataset):
                     f"{n}_subformula_vec",
                     f"{n}_parent_formula_vec",
                     f"{n}_adduct",
+                    f"{n}_subformula_carrier",
                 )
                 if c in ds.column_names
             ]
@@ -547,7 +548,7 @@ class SpectrumDataset(torch.utils.data.Dataset):
         """Assign subformulae to peaks and add them as named columns.
 
         Reads molecular formulae and adducts from an external CSV/TSV ``source`` and
-        runs per-peak subformula assignment (as in MIST). Three columns are
+        runs per-peak subformula assignment (as in MIST). Four columns are
         added:
 
         - ``{name}_subformula_vec``: flat ``int16`` sequence of length
@@ -555,6 +556,11 @@ class SpectrumDataset(torch.utils.data.Dataset):
         - ``{name}_parent_formula_vec``: ``int16`` sequence of length
           ``ELEMENT_DIM`` (parent molecular formula bag-of-atoms).
         - ``{name}_adduct``: raw adduct string used for the assignment.
+        - ``{name}_subformula_carrier``: ``int8`` sequence of length
+          ``N_peaks``: the charge carrier of each peak's subformula, 1 = a
+          plain proton gained/lost, 2 = the precursor's adduct, 0 = no
+          subformula (codes and :func:`~metabo_depthcharge.spec.subformulae.carrier_ion`
+          in :mod:`metabo_depthcharge.spec.subformulae`).
 
         Unmatched peaks (outside ppm tolerance, or missing/invalid
         formula/adduct) receive zero vectors.
@@ -594,8 +600,9 @@ class SpectrumDataset(torch.utils.data.Dataset):
         Returns
         -------
         SpectrumDataset
-            New dataset with three new columns: ``{name}_subformula_vec``,
-            ``{name}_parent_formula_vec``, and ``{name}_adduct``.
+            New dataset with four new columns: ``{name}_subformula_vec``,
+            ``{name}_parent_formula_vec``, ``{name}_adduct`` and
+            ``{name}_subformula_carrier``.
         """
 
         src_df = pd.read_csv(source, sep=None, engine="python")
@@ -614,6 +621,7 @@ class SpectrumDataset(torch.utils.data.Dataset):
         vec_col = f"{name}_subformula_vec"
         parent_col = f"{name}_parent_formula_vec"
         adduct_col = f"{name}_adduct"
+        carrier_col = f"{name}_subformula_carrier"
 
         formulas = src_df[source_formula_col].fillna("").astype(str).tolist()
         adducts = src_df[source_adduct_col].fillna("").astype(str).tolist()
@@ -621,10 +629,15 @@ class SpectrumDataset(torch.utils.data.Dataset):
         def _fn(row, idx):
             mz = np.asarray(row["mz"], dtype=np.float64)
             adduct = adducts[idx]
-            vecs, parent_vec, _ = assign_peak_subformulae(
-                mz, formulas[idx], adduct, ppm
+            vecs, parent_vec, _, carriers = assign_peak_subformulae(
+                mz, formulas[idx], adduct, ppm, return_carriers=True
             )
-            return {vec_col: vecs, parent_col: parent_vec, adduct_col: adduct}
+            return {
+                vec_col: vecs,
+                parent_col: parent_vec,
+                adduct_col: adduct,
+                carrier_col: carriers,
+            }
 
         in_memory = save_to is None
         with hf_tempcache(dir=tmp_dir) as cache_dir:
@@ -675,7 +688,9 @@ class SpectrumDataset(torch.utils.data.Dataset):
             row[f"{name}_subformula_vec"].sum(dim=-1) != 0
         )  # (N_peaks,); vec is (N_peaks, D) after _parse
         filter_key = {"mz", "intensity"} | {
-            k for k in row if k.endswith("_subformula_vec")
+            k
+            for k in row
+            if k.endswith("_subformula_vec") or k.endswith("_subformula_carrier")
         }
         return {k: v[valid] if k in filter_key else v for k, v in row.items()}
 
@@ -725,7 +740,8 @@ class SpectrumDataset(torch.utils.data.Dataset):
               :class:`~metabo_depthcharge.encoders.spectra.MetadataEncoder`.
             - ``subformulae``: dict keyed by subformula set name, each value
               a dict ``{"form_vec": (B, L, ELEMENT_DIM), "parent_form_vec":
-              (B, ELEMENT_DIM)}``. Present only when subformula columns exist.
+              (B, ELEMENT_DIM)}``, plus ``"carrier": (B, L)`` (0-padded) for
+              sets that have one. Present only when subformula columns exist.
             - All other tensor columns: stacked to ``(B,)`` at the top level.
             - String/object columns: passed through as Python lists.
         """
@@ -744,7 +760,9 @@ class SpectrumDataset(torch.utils.data.Dataset):
         metadata = {}
         subformulae = {}
         for k in batch[0]:
-            if k in ("mz", "intensity") or k.endswith("_parent_formula_vec"):
+            if k in ("mz", "intensity") or k.endswith(
+                ("_parent_formula_vec", "_subformula_carrier")
+            ):
                 continue
             if k.endswith("_subformula_vec"):
                 name = k.removesuffix("_subformula_vec")
@@ -753,6 +771,11 @@ class SpectrumDataset(torch.utils.data.Dataset):
                     "form_vec": pad_sequence([r[k] for r in batch], batch_first=True),
                     "parent_form_vec": parents,
                 }
+                if f"{name}_subformula_carrier" in batch[0]:
+                    subformulae[name]["carrier"] = pad_sequence(
+                        [r[f"{name}_subformula_carrier"] for r in batch],
+                        batch_first=True,
+                    )
             else:
                 vals = [r[k] for r in batch]
                 stacked = (

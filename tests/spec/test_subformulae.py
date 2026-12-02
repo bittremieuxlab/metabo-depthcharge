@@ -10,8 +10,13 @@ from metabo_depthcharge.mist_cf.common.chem_utils import (
     ion_to_mass,
 )
 from metabo_depthcharge.spec.subformulae import (
+    ADDUCT_CARRIER,
     MAX_RDBE_GAIN,
+    NO_CARRIER,
+    PROTON_CARRIER,
     assign_peak_subformulae,
+    carrier_ion,
+    carriers,
     formula_to_dense,
     plausible_subformulae,
     rdbe,
@@ -76,6 +81,55 @@ def test_assign_peak_subformulae_either_carrier():
     deprot = formula_mass("C7H6O3") + ion_to_mass["[M-H]-"]
     _v, _p, valid = assign_peak_subformulae(np.array([deprot]), formula, "[M+HCOOH-H]-")
     assert valid.all()
+
+
+def test_assign_peak_subformulae_records_carriers():
+    """return_carriers says per peak whether a plain proton or the adduct matched."""
+    formula, frag = "C9H8O4", "C7H6O3"
+    mz = np.array(
+        [
+            formula_mass(frag) + ion_to_mass["[M+H]+"],  # shed Na, took a proton
+            formula_mass(frag) + ion_to_mass["[M+Na]+"],  # kept the Na
+            9999.0,  # unmatched
+        ]
+    )
+    vecs, _p, valid, peak_carriers = assign_peak_subformulae(
+        mz, formula, "[M+Na]+", return_carriers=True
+    )
+    assert valid.tolist() == [True, True, False]
+    assert peak_carriers.dtype == np.int8
+    assert peak_carriers.tolist() == [PROTON_CARRIER, ADDUCT_CARRIER, NO_CARRIER]
+    vecs = vecs.reshape(-1, ELEMENT_DIM)
+    np.testing.assert_array_equal(vecs[0], formula_to_dense(frag))
+    np.testing.assert_array_equal(vecs[1], formula_to_dense(frag))
+
+    # the ions behind the codes reproduce the peaks' m/z
+    for i in range(2):
+        ion = carrier_ion("[M+Na]+", int(peak_carriers[i]))
+        assert formula_mass(frag) + ion_to_mass[ion] == pytest.approx(mz[i])
+
+    # [M+H]+: the adduct is the plain proton, so every match is PROTON_CARRIER
+    _v, _p, _val, peak_carriers = assign_peak_subformulae(
+        mz[:1], formula, "[M+H]+", return_carriers=True
+    )
+    assert peak_carriers.tolist() == [PROTON_CARRIER]
+
+    # fallbacks return all-NO_CARRIER, and the default stays a 3-tuple
+    _v, _p, _val, peak_carriers = assign_peak_subformulae(
+        mz, "", "[M+Na]+", return_carriers=True
+    )
+    assert (peak_carriers == NO_CARRIER).all()
+    assert len(assign_peak_subformulae(mz, formula, "[M+Na]+")) == 3
+
+
+def test_carriers_per_adduct():
+    assert carriers("[M+H]+") == [PROTON_CARRIER]
+    assert carriers("[M-H]-") == [PROTON_CARRIER]
+    assert carriers("[M]+") == [ADDUCT_CARRIER]
+    assert carriers("[M+Na]+") == [PROTON_CARRIER, ADDUCT_CARRIER]
+    assert carriers("[M+NH4]+") == [PROTON_CARRIER, ADDUCT_CARRIER]  # alias
+    assert carrier_ion("[M+NH4]+", ADDUCT_CARRIER) == "[M+H3N+H]+"
+    assert carrier_ion("[M+Cl]-", PROTON_CARRIER) == "[M-H]-"
 
 
 def test_plausible_subformulae_rdbe_window():
